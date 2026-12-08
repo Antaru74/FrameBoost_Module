@@ -41,8 +41,7 @@ jobs:
             -Wextra \
             -Werror \
             -s \
-            -fPIE \
-            -pie
+            -fPIE
       
       - name: Prepare Magisk Module Structure
         run: |
