@@ -288,7 +288,7 @@ int main(void) {
     printf("FrameBoost v5.0 - Event-Driven (Anti-Panas)\n");
     printf("========================================\n");
     printf("Logika: Burst 1 detik saat disentuh, lalu lepas.\n");
-    printf("Tidak ada polling CPU usage (0% overhead idle).\n");
+    printf("Tidak ada polling CPU usage (0%% overhead idle).\n");
     printf("========================================\n");
     fflush(stdout);
     
