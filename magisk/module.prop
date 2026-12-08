@@ -1,0 +1,7 @@
+id=frameboost_daemon
+name=FrameBoost System-Wide
+version=v1.0
+versionCode=1
+author=Antaru74
+description=Native daemon untuk optimasi penjadwalan frame (uclamp) system-wide. Memaksa EAS menggunakan core Performance untuk thread rendering (RenderThread, hwuiTask, SurfaceFlinger). Aman untuk kernel GKI 6.1+. Tidak memodifikasi kernel.
+updateJson=https://raw.githubusercontent.com/Antaru74/FrameBoost_Module/main/magisk/update.json
