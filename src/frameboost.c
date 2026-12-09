@@ -43,7 +43,6 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -348,6 +347,26 @@ static void cfg_sanitize(void) {
     for (char *t = strtok_r(tmp, ", ", &save); t && g_nextra < FB_MAX_EXTRA; t = strtok_r(NULL, ", ", &save)) {
         scopy(g_extra[g_nextra], sizeof g_extra[0], t);
         g_nextra++;
+    }
+}
+
+/* Terapkan chmod 644 pada semua path sysfs yang terdaftar di config */
+static void chmod_config_paths(void) {
+    const char *paths[] = {
+        g_cfg.gpu_min,
+        g_cfg.gpu_avail,
+        g_cfg.gpu_busy,
+        g_cfg.ddr_min,
+        g_cfg.ddr_avail,
+        g_cfg.l3_min,
+        g_cfg.l3_avail
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (paths[i][0]) {
+            if (chmod(paths[i], 0644) != 0) {
+                LOGV("chmod 644 %s gagal: %s\n", paths[i], strerror(errno));
+            }
+        }
     }
 }
 
@@ -1232,6 +1251,7 @@ int main(int argc, char **argv) {
     cfg_load(conf);
     if (force_verbose) g_cfg.verbose = 1;
     cfg_sanitize();
+    chmod_config_paths(); /* Terapkan permission 644 ke path sysfs */
     flog("FrameBoost v" FB_VERSION " start (sample=%dms idle=%dms)\n", g_cfg.sample_ms, g_cfg.idle_ms);
 
     mkdir(CONF_DIR, 0755);
