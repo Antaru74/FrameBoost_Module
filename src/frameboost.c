@@ -1,5 +1,5 @@
 /*
- * FrameBoost v8.0 - Frame-pressure-aware boost daemon
+ * FrameBoost v9.0 - Frame-pressure + display-commit feedback daemon
  * ===================================================
  *
  * Ide dasar: jangan menebak beban dari sentuhan saja. Ukur langsung
@@ -14,6 +14,9 @@
  *           3. level 0..3: naik instan, turun bertahap (hysteresis)
  *           4. level -> uclamp.min per-thread + floor GPU/DDR/L3
  *           5. thermal guard membatasi level maksimum
+ *           6. frame monitor: baca penanda commit display dari ftrace
+ *              instance privat (aktif hanya saat ACTIVE). Commit telat
+ *              + pipeline sibuk = jank -> level naik langsung.
  *  Tidak ada affinity paksa: scheduler (EAS) tetap bebas menempatkan thread,
  *  uclamp hanya memberi petunjuk kapasitas minimum.
  *
@@ -45,7 +48,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define FB_VERSION "6.0"
+#define FB_VERSION "7.0"
 #define CONF_DIR   "/data/adb/frameboost"
 #define LOCK_PATH  CONF_DIR "/frameboost.lock"
 #define DEF_CONF   CONF_DIR "/frameboost.conf"
@@ -55,6 +58,7 @@
 #define FB_MAX_FREQ   32
 #define FB_MAX_EXTRA  8
 #define NS_PER_MS  1000000ULL
+#define FB_TRACE_BUF_KB 64
 
 #ifndef __NR_sched_setattr
 #define __NR_sched_setattr 274
@@ -102,6 +106,13 @@ typedef struct {
     char ddr_min[128], ddr_avail[128];
     char l3_min[128], l3_avail[128];
     char extra[128];
+    int frame_trace;        /* 1 = frame monitor aktif                    */
+    int jank_ratio;         /* commit dianggap telat jika > ratio% tipikal */
+    int jank_press;         /* pipeline 'sibuk' jika pressure >= ini       */
+    int jank_cooldown_ms;   /* jeda minimum antar bump                     */
+    char trace_dir[96];
+    char frame_event[64];
+    char frame_marker[64];
 } cfg_t;
 
 static cfg_t g_cfg;
@@ -147,6 +158,13 @@ static const opt_t k_opts[] = {
     {"ddr_avail",      K_STR, g_cfg.ddr_avail,     sizeof g_cfg.ddr_avail},
     {"l3_min",         K_STR, g_cfg.l3_min,        sizeof g_cfg.l3_min},
     {"l3_avail",       K_STR, g_cfg.l3_avail,      sizeof g_cfg.l3_avail},
+    {"frame_trace",    K_INT, &g_cfg.frame_trace,  0},
+    {"jank_ratio",     K_INT, &g_cfg.jank_ratio,   0},
+    {"jank_press",     K_INT, &g_cfg.jank_press,   0},
+    {"jank_cooldown_ms", K_INT, &g_cfg.jank_cooldown_ms, 0},
+    {"trace_dir",      K_STR, g_cfg.trace_dir,     sizeof g_cfg.trace_dir},
+    {"frame_event",    K_STR, g_cfg.frame_event,   sizeof g_cfg.frame_event},
+    {"frame_marker",   K_STR, g_cfg.frame_marker,  sizeof g_cfg.frame_marker},
 };
 
 /* ============================================================
@@ -223,6 +241,12 @@ static void cfg_defaults(void) {
     scopy(g_cfg.ddr_avail, sizeof g_cfg.ddr_avail, "/sys/devices/system/cpu/bus_dcvs/DDR/available_frequencies");
     scopy(g_cfg.l3_min,    sizeof g_cfg.l3_min,    "/sys/devices/system/cpu/bus_dcvs/L3/min_freq");
     scopy(g_cfg.l3_avail,  sizeof g_cfg.l3_avail,  "/sys/devices/system/cpu/bus_dcvs/L3/available_frequencies");
+    g_cfg.frame_trace = 1;
+    g_cfg.jank_ratio = 150;
+    g_cfg.jank_press = 150;
+    g_cfg.jank_cooldown_ms = 100;
+    scopy(g_cfg.frame_event,  sizeof g_cfg.frame_event,  "sde/tracing_mark_write");
+    scopy(g_cfg.frame_marker, sizeof g_cfg.frame_marker, "sde_kms_complete_commit");
 }
 
 static bool parse3(const char *s, int64_t out[3]) {
@@ -305,6 +329,9 @@ static void cfg_sanitize(void) {
     g_cfg.gpu_poll_ms = clampi(g_cfg.gpu_poll_ms, 16, 1000);
     g_cfg.thermal_ms  = clampi(g_cfg.thermal_ms, 500, 60000);
     g_cfg.discover_ms = clampi(g_cfg.discover_ms, 500, 60000);
+    g_cfg.jank_ratio  = clampi(g_cfg.jank_ratio, 110, 400);
+    g_cfg.jank_press  = clampi(g_cfg.jank_press, 0, 1000);
+    g_cfg.jank_cooldown_ms = clampi(g_cfg.jank_cooldown_ms, 20, 1000);
     for (int i = 0; i < 3; i++) {
         g_cfg.uclamp[i] = clampi(g_cfg.uclamp[i], 0, 1024);
         g_cfg.gpu_pct[i] = clampi(g_cfg.gpu_pct[i], 0, 100);
@@ -855,6 +882,216 @@ static int g_ema, g_gpu_busy;
 static int g_gpu_fd = -1;
 static uint64_t g_kick_until, g_last_input, g_last_gpu;
 
+/* ============================================================
+ * FRAME MONITOR - penanda commit display via ftrace instance privat
+ * Event hanya di-enable saat ACTIVE (idle = 0 overhead, 0 wakeup).
+ * Tiap tick: baca trace_pipe non-blocking, ambil timestamp marker
+ * "begin" commit, hitung interval antar commit.
+ * ============================================================ */
+static int g_ft_en = -1, g_ft_pipe = -1;
+static char g_ft_inst[224];
+static bool g_ft_on;
+static char g_fbuf[8192];
+static size_t g_flen;
+static uint64_t g_fc_last, g_fc_typ, g_fc_jank_at, g_fc_stat_ns;
+static int g_fc_late_run, g_fc_frames, g_fc_jank;
+
+static void wr_file(const char *dir, const char *name, const char *val) {
+    char p[320];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    int fd = open(p, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t w = write(fd, val, strlen(val));
+    (void)w;
+    close(fd);
+}
+
+static void frame_init(void) {
+    if (!g_cfg.frame_trace || !g_cfg.frame_marker[0] || !g_cfg.frame_event[0]) return;
+    const char *cand[2];
+    int nc = 0;
+    if (g_cfg.trace_dir[0]) {
+        cand[nc++] = g_cfg.trace_dir;
+    } else {
+        cand[nc++] = "/sys/kernel/tracing";
+        cand[nc++] = "/sys/kernel/debug/tracing";
+    }
+    for (int i = 0; i < nc && g_ft_en < 0; i++) {
+        char p[320];
+        snprintf(g_ft_inst, sizeof g_ft_inst, "%s/instances/frameboost", cand[i]);
+        if (mkdir(g_ft_inst, 0755) != 0 && errno != EEXIST) {
+            g_ft_inst[0] = '\0';
+            continue;
+        }
+        snprintf(p, sizeof p, "%s/events/%s/enable", g_ft_inst, g_cfg.frame_event);
+        g_ft_en = open(p, O_WRONLY | O_CLOEXEC);
+        if (g_ft_en < 0) {
+            (void)rmdir(g_ft_inst);
+            g_ft_inst[0] = '\0';
+        }
+    }
+    if (g_ft_en < 0) {
+        flog("frame: tracefs/event '%s' tidak tersedia -> frame monitor nonaktif\n", g_cfg.frame_event);
+        return;
+    }
+    char kb[16];
+    snprintf(kb, sizeof kb, "%d", FB_TRACE_BUF_KB);
+    wr_file(g_ft_inst, "tracing_on", "1");
+    wr_file(g_ft_inst, "buffer_size_kb", kb);
+    wr_file(g_ft_inst, "options/markers", "0");   /* buang noise trace_marker userspace */
+    wr_file(g_ft_inst, "trace_clock", "mono");
+    ssize_t w = pwrite(g_ft_en, "0", 1, 0);       /* bersihkan sisa enable dari crash */
+    (void)w;
+
+    char pp[320];
+    snprintf(pp, sizeof pp, "%s/trace_pipe", g_ft_inst);
+    g_ft_pipe = open(pp, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (g_ft_pipe < 0) {
+        flog("frame: trace_pipe tidak bisa dibuka (%s) -> frame monitor nonaktif\n", strerror(errno));
+        close(g_ft_en);
+        g_ft_en = -1;
+        (void)rmdir(g_ft_inst);
+        g_ft_inst[0] = '\0';
+        return;
+    }
+    flog("frame: monitor aktif, event=%s marker=%s\n", g_cfg.frame_event, g_cfg.frame_marker);
+}
+
+static void frame_drain(void) {
+    char tmp[1024];
+    while (g_ft_pipe >= 0 && read(g_ft_pipe, tmp, sizeof tmp) > 0) {
+    }
+    g_flen = 0;
+}
+
+static void frame_enable(bool on) {
+    if (g_ft_en < 0 || g_ft_on == on) return;
+    if (on) {
+        frame_drain();
+        g_fc_last = 0;
+        g_fc_late_run = 0;
+        g_fc_frames = 0;
+        g_fc_jank = 0;
+        g_fc_stat_ns = now_ns();
+    }
+    ssize_t w = pwrite(g_ft_en, on ? "1" : "0", 1, 0);
+    (void)w;
+    g_ft_on = on;
+}
+
+static void frame_shutdown(void) {
+    frame_enable(false);
+    if (g_ft_pipe >= 0) close(g_ft_pipe);
+    if (g_ft_en >= 0) close(g_ft_en);
+    g_ft_pipe = g_ft_en = -1;
+    if (g_ft_inst[0]) (void)rmdir(g_ft_inst);
+    g_ft_inst[0] = '\0';
+}
+
+/* baris: "<comm>-<pid> [cpu] flags <sec>.<frac>: tracing_mark_write: B|pid|<marker>|0"
+ * true hanya untuk marker BEGIN; ts diisi dalam ns */
+static bool frame_line_ts(const char *line, uint64_t *ts) {
+    const char *mk = strstr(line, g_cfg.frame_marker);
+    if (!mk) return false;
+    const char *b = strstr(line, ": B|");
+    if (!b || b > mk) return false;
+    const char *q = strstr(line, "] ");
+    if (!q || q > b) return false;
+    q += 2;
+    while (*q && *q != ' ') q++;      /* flags */
+    while (*q == ' ') q++;
+    char *e;
+    unsigned long long sec = strtoull(q, &e, 10);
+    if (e == q || *e != '.') return false;
+    const char *f = e + 1;
+    unsigned long long frac = strtoull(f, &e, 10);
+    int digits = (int)(e - f);
+    if (digits <= 0 || digits > 9) return false;
+    for (int i = digits; i < 9; i++) frac *= 10;
+    *ts = (uint64_t)sec * 1000000000ULL + (uint64_t)frac;
+    return true;
+}
+
+static void ctl_bump(ctl_t *c, int min_level) {
+    if (c->level < min_level) c->level = min_level;
+    else if (c->level < 3) c->level++;
+    c->down = 0;
+}
+
+/* frame telat. Hanya dihitung jika pipeline sibuk (CPU atau GPU); kalau santai,
+ * berarti app memang tidak memproduksi frame (fling selesai, layar diam) */
+static void frame_jank(uint64_t now) {
+    g_fc_jank++;
+    bool gpu_busy = g_gpu_fd >= 0 && g_gpu_busy >= g_cfg.gpu_thr[0];
+    bool cpu_busy = !g_have_stat || g_ema >= g_cfg.jank_press;
+    if (!cpu_busy && !gpu_busy) return;
+    if (now - g_fc_jank_at < (uint64_t)g_cfg.jank_cooldown_ms * NS_PER_MS) return;
+    g_fc_jank_at = now;
+    ctl_bump(&g_cpu, 2);
+    if (g_ema < g_cfg.thr[g_cpu.level - 1]) g_ema = g_cfg.thr[g_cpu.level - 1];
+    if (gpu_busy) ctl_bump(&g_gpu, 1);
+    LOGV("jank: bump cpu=%d gpu=%d (press=%d gpu%%=%d)\n", g_cpu.level, g_gpu.level, g_ema, g_gpu_busy);
+}
+
+static void frame_on_commit(uint64_t ts, uint64_t now) {
+    uint64_t last = g_fc_last;
+    g_fc_last = ts;
+    g_fc_frames++;
+    if (last == 0 || ts <= last) return;
+    uint64_t d = ts - last;
+    if (d < 2 * NS_PER_MS) return;                       /* commit ganda */
+    if (d > 100 * NS_PER_MS) { g_fc_late_run = 0; return; } /* jeda panjang, bukan jank */
+    if (g_fc_typ == 0) { g_fc_typ = d; return; }
+
+    if (d * 100 <= g_fc_typ * (uint64_t)g_cfg.jank_ratio) {
+        g_fc_late_run = 0;
+        if (d < g_fc_typ) g_fc_typ -= (g_fc_typ - d) / (d * 4 < g_fc_typ * 3 ? 3 : 8);
+        else              g_fc_typ += (d - g_fc_typ) / 8;
+        return;
+    }
+    if (++g_fc_late_run >= 4) {   /* ritme baru (mis. LTPO turun refresh), bukan jank */
+        g_fc_typ = d;
+        g_fc_late_run = 0;
+        return;
+    }
+    frame_jank(now);
+}
+
+static void frame_parse(uint64_t now) {
+    g_fbuf[g_flen] = '\0';
+    char *line = g_fbuf;
+    char *nl;
+    while ((nl = memchr(line, '\n', (size_t)(g_fbuf + g_flen - line))) != NULL) {
+        *nl = '\0';
+        uint64_t ts;
+        if (frame_line_ts(line, &ts)) frame_on_commit(ts, now);
+        line = nl + 1;
+    }
+    size_t rest = (size_t)(g_fbuf + g_flen - line);
+    memmove(g_fbuf, line, rest);
+    g_flen = rest;
+}
+
+static void frame_poll(uint64_t now) {
+    if (!g_ft_on) return;
+    for (;;) {
+        if (g_flen >= sizeof g_fbuf - 1) g_flen = 0;     /* tanpa newline: buang */
+        ssize_t n = read(g_ft_pipe, g_fbuf + g_flen, sizeof g_fbuf - 1 - g_flen);
+        if (n <= 0) break;
+        g_flen += (size_t)n;
+        frame_parse(now);
+    }
+}
+
+static void frame_stats(uint64_t now) {
+    if (!g_cfg.verbose || !g_ft_on || now - g_fc_stat_ns < 1000 * NS_PER_MS) return;
+    flog("frame: commits=%d jank=%d typ=%lluus\n", g_fc_frames, g_fc_jank,
+         (unsigned long long)(g_fc_typ / 1000));
+    g_fc_frames = 0;
+    g_fc_jank = 0;
+    g_fc_stat_ns = now;
+}
+
 static void apply_levels(int cpu_lvl, int gpu_lvl) {
     g_cur_cpu_lvl = cpu_lvl;
     g_cur_gpu_lvl = gpu_lvl;
@@ -891,6 +1128,7 @@ static void go_idle(void) {
     memset(&g_gpu, 0, sizeof g_gpu);
     g_ema = 0;
     apply_levels(0, 0);
+    frame_enable(false);
     LOGV("idle\n");
 }
 
@@ -899,6 +1137,7 @@ static void wake(uint64_t now) {
     if (g_therm_fd >= 0 && now - g_last_thermal >= (uint64_t)g_cfg.thermal_ms * NS_PER_MS)
         thermal_update(now);
     update_levels(now);                       /* kick segera, sebelum scan thread */
+    frame_enable(true);
     if (g_have_stat) {
         discover(now);
         for (int i = 0; i < g_ntr; i++) g_tr[i].primed = false;
@@ -927,6 +1166,8 @@ static bool tick(uint64_t now) {
         else           g_ema -= (g_ema - p) >> 2; /* decay 25%/sampel */
         ctl_update(&g_cpu, g_ema, g_cfg.thr, g_cfg.hyst, g_down_n);
     }
+    frame_poll(now);      /* umpan balik jank dari commit display */
+    frame_stats(now);
     update_levels(now);
 
     if (g_cur_cpu_lvl == 0 && g_cur_gpu_lvl == 0 && now >= g_kick_until &&
@@ -967,6 +1208,7 @@ static void pin_self_little(void) {
 
 static void shutdown_all(void) {
     apply_levels(0, 0);
+    frame_shutdown();
     while (g_ntr > 0) untrack(g_ntr - 1, true);
 }
 
@@ -1036,6 +1278,7 @@ int main(int argc, char **argv) {
         if (g_gpu_fd < 0) flog("gpu busy tidak bisa dibaca -> GPU hanya ikut kick\n");
     }
     thermal_open();
+    frame_init();
     if (g_have_stat) g_sf_pid = find_sf();
     flog("surfaceflinger pid=%d\n", (int)g_sf_pid);
 
