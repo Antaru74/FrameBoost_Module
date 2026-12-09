@@ -237,9 +237,9 @@ static void cfg_defaults(void) {
     scopy(g_cfg.gpu_min,   sizeof g_cfg.gpu_min,   "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq");
     scopy(g_cfg.gpu_avail, sizeof g_cfg.gpu_avail, "/sys/class/kgsl/kgsl-3d0/devfreq/available_frequencies");
     scopy(g_cfg.gpu_busy,  sizeof g_cfg.gpu_busy,  "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
-    scopy(g_cfg.ddr_min,   sizeof g_cfg.ddr_min,   "/sys/devices/system/cpu/bus_dcvs/DDR/min_freq");
+    scopy(g_cfg.ddr_min,   sizeof g_cfg.ddr_min,   "/sys/devices/system/cpu/bus_dcvs/DDR/hw_min_freq");
     scopy(g_cfg.ddr_avail, sizeof g_cfg.ddr_avail, "/sys/devices/system/cpu/bus_dcvs/DDR/available_frequencies");
-    scopy(g_cfg.l3_min,    sizeof g_cfg.l3_min,    "/sys/devices/system/cpu/bus_dcvs/L3/min_freq");
+    scopy(g_cfg.l3_min,    sizeof g_cfg.l3_min,    "/sys/devices/system/cpu/bus_dcvs/L3/hw_min_freq");
     scopy(g_cfg.l3_avail,  sizeof g_cfg.l3_avail,  "/sys/devices/system/cpu/bus_dcvs/L3/available_frequencies");
     g_cfg.frame_trace = 1;
     g_cfg.jank_ratio = 150;
