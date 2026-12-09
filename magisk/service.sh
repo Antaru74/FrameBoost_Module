@@ -66,6 +66,11 @@ fi
 # Bersihkan instance lama
 cleanup_old
 
+
+CONF_DIR=/data/adb/frameboost
+mkdir -p "$CONF_DIR"
+[ -f "$CONF_DIR/frameboost.conf" ] || cp "$MODDIR/frameboost.conf" "$CONF_DIR/frameboost.conf"
+
 # Jalankan daemon di background
 log "Starting FrameBoost Daemon..."
 nohup "$DAEMON" >> "$LOGFILE" 2>&1 &
