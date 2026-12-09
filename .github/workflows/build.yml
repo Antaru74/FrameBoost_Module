@@ -11,23 +11,33 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-      
+
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
           ndk-version: r26b
           add-to-path: false
-      
+
       - name: Set Environment Variables
         run: |
           echo "NDK_PATH=${{ steps.setup-ndk.outputs.ndk-path }}" >> $GITHUB_ENV
           echo "TOOLCHAIN=${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64" >> $GITHUB_ENV
-      
+
+      - name: Verify Required Files
+        run: |
+          for f in src/frameboost.c magisk/module.prop magisk/service.sh magisk/frameboost.conf; do
+            if [ ! -f "$f" ]; then
+              echo "❌ File tidak ditemukan: $f"
+              exit 1
+            fi
+          done
+          echo "✅ Semua file yang dibutuhkan ada"
+
       - name: Compile FrameBoost Daemon (arm64)
         run: |
           mkdir -p build
@@ -42,45 +52,45 @@ jobs:
             -Werror \
             -s \
             -fPIE
-      
+
       - name: Prepare Magisk Module Structure
         run: |
           MODULE_DIR="FrameBoost_Module"
           mkdir -p "$MODULE_DIR/system/bin"
-          
-          # Copy binary
+
+          # Binary daemon
           cp build/frameboost_daemon "$MODULE_DIR/system/bin/"
           chmod 755 "$MODULE_DIR/system/bin/frameboost_daemon"
-          
-          # Copy module files
+
+          # File modul
           cp magisk/module.prop "$MODULE_DIR/"
           cp magisk/service.sh "$MODULE_DIR/"
+          cp magisk/frameboost.conf "$MODULE_DIR/"
           chmod 755 "$MODULE_DIR/service.sh"
-          
-          # Verify structure
+          chmod 644 "$MODULE_DIR/frameboost.conf"
+
           echo "📦 Module structure:"
           find "$MODULE_DIR" -type f
-      
+
       - name: Create ZIP Package
         run: |
           cd FrameBoost_Module
           zip -r9 ../FrameBoost_Module.zip .
           cd ..
-          
-          # Show ZIP info
+
           ls -lh FrameBoost_Module.zip
           unzip -l FrameBoost_Module.zip
-      
+
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FrameBoost_Module
           path: FrameBoost_Module.zip
           retention-days: 30
-      
+
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: FrameBoost_Module.zip
           generate_release_notes: true
